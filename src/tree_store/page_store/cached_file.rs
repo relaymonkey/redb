@@ -314,7 +314,9 @@ pub(super) struct PagedCachedFile {
     // cannot observe them: pages are copy-on-write, and a freed offset is only reallocated once
     // no live read transaction can reference it.
     committed_pages_buffered: AtomicBool,
-    max_cache_size: usize,
+    // Changed at runtime by set_max_cache_size(). A soft limit, so loads are Relaxed: the
+    // operation that observes a stale value evicts by at most a page too few or too many.
+    max_cache_size: AtomicUsize,
     // Rotates the starting stripe for read-cache eviction
     next_eviction_stripe: AtomicUsize,
     #[cfg(feature = "cache_metrics")]
@@ -355,7 +357,7 @@ impl PagedCachedFile {
             read_cache_transaction_id: Mutex::new(None),
             write_buffer_bytes: AtomicUsize::new(0),
             committed_pages_buffered: AtomicBool::new(false),
-            max_cache_size,
+            max_cache_size: AtomicUsize::new(max_cache_size),
             next_eviction_stripe: AtomicUsize::new(0),
             #[cfg(feature = "cache_metrics")]
             reads_total: AtomicU64::default(),
@@ -402,8 +404,12 @@ impl PagedCachedFile {
         &self.write_buffer[stripe]
     }
 
-    #[allow(clippy::unused_self)]
     pub(crate) fn cache_stats(&self) -> CacheStats {
+        // The byte counters drive eviction, so they are maintained without the feature
+        let read_bytes = self.read_cache_bytes.load(Ordering::Acquire);
+        let write_bytes = self.write_buffer_bytes.load(Ordering::Acquire);
+        let used_bytes = read_bytes + write_bytes;
+
         #[cfg(not(feature = "cache_metrics"))]
         {
             CacheStats {
@@ -412,7 +418,7 @@ impl PagedCachedFile {
                 read_misses: 0,
                 write_hits: 0,
                 write_misses: 0,
-                used_bytes: 0,
+                used_bytes,
             }
         }
 
@@ -422,17 +428,47 @@ impl PagedCachedFile {
             let read_total = self.reads_total.load(Ordering::Acquire);
             let write_hits = self.writes_hits.load(Ordering::Acquire);
             let write_total = self.writes_total.load(Ordering::Acquire);
-            let read_bytes = self.read_cache_bytes.load(Ordering::Acquire);
-            let write_bytes = self.write_buffer_bytes.load(Ordering::Acquire);
             CacheStats {
                 evictions: self.evictions.load(Ordering::Acquire),
                 read_hits,
                 read_misses: read_total - read_hits,
                 write_hits,
                 write_misses: write_total - write_hits,
-                used_bytes: read_bytes + write_bytes,
+                used_bytes,
             }
         }
+    }
+
+    // Changes the cache budget. Lowering it brings the cache under the new budget before returning:
+    // the write buffer is written out down to its half, as write() does under pressure, and the
+    // read cache is then evicted down to what the budget has left. The budget stays soft: a page
+    // lent out as a WritablePage cannot be written out until it is returned, and a concurrent read
+    // or write can add a page before this returns.
+    //
+    // Stripes are locked one at a time with nothing else held, so this cannot deadlock against a
+    // writer holding one: no path blocks on a second stripe while holding a first.
+    pub(super) fn set_max_cache_size(&self, max_cache_size: usize) -> Result {
+        self.file.check_failure()?;
+        self.max_cache_size.store(max_cache_size, Ordering::Relaxed);
+        let half = max_cache_size / 2;
+        for stripe in &self.write_buffer {
+            let excess = self
+                .write_buffer_bytes
+                .load(Ordering::Acquire)
+                .saturating_sub(half);
+            if excess == 0 {
+                break;
+            }
+            let mut lock = stripe.lock().unwrap();
+            self.flush_lowest_priority(&mut lock, excess, Writeback::Required)?;
+        }
+        let write_bytes = self.write_buffer_bytes.load(Ordering::Acquire);
+        let read_bytes = self.read_cache_bytes.load(Ordering::Acquire);
+        if read_bytes + write_bytes > max_cache_size {
+            let lock = self.write_buffer[0].lock().unwrap();
+            self.evict_from_read_cache(read_bytes + write_bytes - max_cache_size, &lock);
+        }
+        Ok(())
     }
 
     pub(crate) fn close(&self) -> Result {
@@ -486,6 +522,7 @@ impl PagedCachedFile {
     }
 
     fn flush_write_buffer(&self) -> Result {
+        let max_cache_size = self.max_cache_size.load(Ordering::Relaxed);
         for stripe in &self.write_buffer {
             let mut write_buffer = stripe.lock().unwrap();
 
@@ -500,7 +537,7 @@ impl PagedCachedFile {
                 let len = buffer.len();
                 let cache_size = self.read_cache_bytes.fetch_add(len, Ordering::AcqRel);
 
-                if cache_size + len <= self.max_cache_size {
+                if cache_size + len <= max_cache_size {
                     let cache_slot: usize = (offset % Self::lock_stripes()).try_into().unwrap();
                     let mut lock = self.read_cache[cache_slot].write().unwrap();
                     if let Some(replaced) = lock.insert(*offset, buffer) {
@@ -693,7 +730,7 @@ impl PagedCachedFile {
                 // flushed, or the read cache's, once it is evicted -- leaves the other counted
                 // exactly once.
                 let cache_size = self.read_cache_bytes.fetch_add(len, Ordering::AcqRel);
-                if cache_size + len <= self.max_cache_size {
+                if cache_size + len <= self.max_cache_size.load(Ordering::Relaxed) {
                     let mut write_lock = self.read_cache[cache_slot].write().unwrap();
                     if let Some(replaced) = write_lock.insert(offset, result.clone()) {
                         // A race could cause us to replace an existing buffer
@@ -720,7 +757,7 @@ impl PagedCachedFile {
         if self.committed_pages_buffered.load(Ordering::Acquire) {
             let read_bytes = self.read_cache_bytes.load(Ordering::Acquire);
             let write_bytes = self.write_buffer_bytes.load(Ordering::Acquire);
-            if read_bytes + len + write_bytes > self.max_cache_size {
+            if read_bytes + len + write_bytes > self.max_cache_size.load(Ordering::Relaxed) {
                 let _ = self.flush_buffered_pages(len);
             }
         }
@@ -740,7 +777,8 @@ impl PagedCachedFile {
         // over-eviction spikes.  `write_bytes` is read after any reclaim above,
         // so this only evicts for a shortfall the reclaim did not cover.
         let write_bytes = self.write_buffer_bytes.load(Ordering::Acquire);
-        let over_total = cache_size + len + write_bytes > self.max_cache_size;
+        let over_total =
+            cache_size + len + write_bytes > self.max_cache_size.load(Ordering::Relaxed);
         let mut removed = 0;
         if over_total {
             while removed < len {
@@ -904,7 +942,8 @@ impl PagedCachedFile {
         } else {
             let previous = self.write_buffer_bytes.fetch_add(len, Ordering::AcqRel);
             let mut write_bytes = previous + len;
-            let half = self.max_cache_size / 2;
+            let max_cache_size = self.max_cache_size.load(Ordering::Relaxed);
+            let half = max_cache_size / 2;
 
             // Rule 1: hold the write buffer at or below 50%, flushing the
             // excess to disk. The budget is global, so drain the stripe we
@@ -947,8 +986,8 @@ impl PagedCachedFile {
             // exceeds the budget then read must be > 50%, so evict from the
             // read cache (fairness: we only take from read when read > 50%).
             let read_bytes = self.read_cache_bytes.load(Ordering::Acquire);
-            if write_bytes + read_bytes > self.max_cache_size {
-                self.evict_from_read_cache(write_bytes + read_bytes - self.max_cache_size, &lock);
+            if write_bytes + read_bytes > max_cache_size {
+                self.evict_from_read_cache(write_bytes + read_bytes - max_cache_size, &lock);
             }
             let result = if let Some(data) = existing {
                 #[cfg(feature = "cache_metrics")]
@@ -1353,6 +1392,84 @@ mod test {
             cached_file.read(i * 128, 128, PageHint::Clean).unwrap();
             assert_eq!(cached_file.read_cache_bytes.load(Ordering::Acquire), 0);
         }
+    }
+
+    // Lowering the budget must free the memory before returning, writing out the pages a
+    // non-durable commit left buffered rather than dropping them, while a page lent out as a
+    // WritablePage stays in memory until it is returned
+    #[test]
+    fn set_max_cache_size_evicts_to_the_new_budget() {
+        const PAGE: usize = 128;
+        let (backend, writes) = CountingBackend::new(16 * PAGE as u64);
+        let cached_file = PagedCachedFile::new(Box::new(backend), PAGE as u64, 16 * PAGE);
+
+        for i in 0..6u8 {
+            let mut page = cached_file
+                .write(u64::from(i) * PAGE as u64, PAGE, true)
+                .unwrap();
+            page.mem_mut().fill(i + 1);
+            drop(page);
+        }
+        cached_file.write_barrier();
+        for i in 6..14u64 {
+            cached_file
+                .read(i * PAGE as u64, PAGE, PageHint::Clean)
+                .unwrap();
+        }
+        assert_eq!(
+            cached_file.write_buffer_bytes.load(Ordering::Acquire),
+            6 * PAGE
+        );
+        assert_eq!(
+            cached_file.read_cache_bytes.load(Ordering::Acquire),
+            8 * PAGE
+        );
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
+
+        // Half of four pages holds two buffered pages; the rest of the buffer is written out
+        cached_file.set_max_cache_size(4 * PAGE).unwrap();
+        assert!(cached_file.write_buffer_bytes.load(Ordering::Acquire) <= 2 * PAGE);
+        assert!(
+            cached_file.read_cache_bytes.load(Ordering::Acquire)
+                + cached_file.write_buffer_bytes.load(Ordering::Acquire)
+                <= 4 * PAGE
+        );
+        assert_eq!(writes.load(Ordering::SeqCst), 4);
+        for i in 0..6u8 {
+            assert_eq!(
+                &*cached_file
+                    .read(u64::from(i) * PAGE as u64, PAGE, PageHint::Clean)
+                    .unwrap(),
+                [i + 1; PAGE].as_slice()
+            );
+        }
+
+        // A page being written cannot be written out, so the buffer stays above an empty budget
+        let mut outstanding = cached_file.write(15 * PAGE as u64, PAGE, true).unwrap();
+        outstanding.mem_mut().fill(0xEE);
+        cached_file.set_max_cache_size(0).unwrap();
+        assert_eq!(cached_file.read_cache_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(cached_file.write_buffer_bytes.load(Ordering::Acquire), PAGE);
+        drop(outstanding);
+        cached_file.set_max_cache_size(0).unwrap();
+        assert_eq!(cached_file.write_buffer_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(
+            cached_file.read_direct(15 * PAGE as u64, PAGE).unwrap(),
+            vec![0xEE; PAGE]
+        );
+
+        // Raising the budget lets the cache fill again
+        cached_file.set_max_cache_size(16 * PAGE).unwrap();
+        for i in 0..16u64 {
+            cached_file
+                .read(i * PAGE as u64, PAGE, PageHint::Clean)
+                .unwrap();
+        }
+        assert_eq!(
+            cached_file.read_cache_bytes.load(Ordering::Acquire),
+            16 * PAGE
+        );
+        cached_file.flush().unwrap();
     }
 
     // Pages spilled to the file by write-buffer pressure must stay visible to readers, alongside

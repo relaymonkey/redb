@@ -1,6 +1,9 @@
 # redb - Changelog
 
 ## 5.0.0 - 2026-XX-XX
+* Add `Database::set_cache_size()`, which changes the cache size of an open database. Lowering it
+  frees the memory before returning; raising it lets the cache grow.
+* `CacheStats::used_bytes()` is now reported whether or not the `cache_metrics` feature is enabled.
 * Under the `experimental-api-5` feature flag, turning off the `std` feature now builds redb as a
   `no_std` crate, for embedded targets. `alloc` is still required, as is `panic = "abort"` and a
   target with atomic compare-and-swap -- Cortex-M3 and above, but not Cortex-M0. The file backend

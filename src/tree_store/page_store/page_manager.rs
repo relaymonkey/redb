@@ -1191,6 +1191,10 @@ impl TransactionalMemory {
         self.storage.cache_stats()
     }
 
+    pub(crate) fn set_cache_size(&self, bytes: usize) -> Result {
+        self.storage.set_max_cache_size(bytes)
+    }
+
     pub(crate) fn check_io_errors(&self) -> Result {
         self.storage.check_io_errors()
     }

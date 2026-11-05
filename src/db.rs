@@ -411,6 +411,9 @@ impl CacheStats {
     }
 
     /// Number of bytes in the cache
+    ///
+    /// Unlike the other metrics, this is reported whether or not the "`cache_metrics`" feature is
+    /// enabled
     pub fn used_bytes(&self) -> usize {
         self.used_bytes
     }
@@ -1078,6 +1081,22 @@ impl Database {
             data_root,
             system_root,
         )?)
+    }
+
+    /// Set the amount of memory (in bytes) used for caching data, replacing the value given to
+    /// [`Builder::set_cache_size`]
+    ///
+    /// Takes effect immediately. Lowering the limit evicts pages until the cache fits under it
+    /// before returning: cached reads are dropped, and buffered writes are written to the file
+    /// first, so no committed data is lost and the durability of every commit is unchanged. Raising
+    /// it only lets the cache grow. The limit is soft, as it is for [`Builder::set_cache_size`]:
+    /// pages that a running write transaction is modifying stay in memory, and transactions running
+    /// concurrently can add pages while the cache is being shrunk.
+    ///
+    /// Returns an error only if the database has failed I/O, or writing buffered pages to the file
+    /// fails.
+    pub fn set_cache_size(&self, bytes: usize) -> Result<(), StorageError> {
+        self.mem.set_cache_size(bytes)
     }
 
     /// Compacts the database file
