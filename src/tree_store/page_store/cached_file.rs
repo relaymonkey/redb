@@ -488,7 +488,12 @@ impl PagedCachedFile {
     }
 
     // Evict entries from the read cache to free at least `bytes_needed` bytes.
-    // Iterates through cache stripes and pops lowest-priority entries.
+    //
+    // Pops one lowest-priority entry per stripe per round, cycling the stripes until enough is
+    // freed, so a shortfall of many pages (a shrink of the budget) thins every stripe from its
+    // cold end instead of emptying the first stripes, hot pages included. The one-page shortfall
+    // of a write() is met by the first stripe with an entry, as before. Stops after a round that
+    // frees nothing: the read cache is empty.
     //
     // Caller must hold a write buffer stripe mutex to maintain the lock ordering
     // invariant (write buffer stripe locks are always acquired before read_cache locks).
@@ -500,13 +505,14 @@ impl PagedCachedFile {
         let num_stripes = self.read_cache.len();
         let start = self.next_eviction_stripe.fetch_add(1, Ordering::Relaxed) % num_stripes;
         let mut freed = 0;
-        for i in 0..num_stripes {
-            if freed >= bytes_needed {
-                break;
-            }
-            let stripe = (start + i) % num_stripes;
-            let mut lock = self.read_cache[stripe].write().unwrap();
-            while freed < bytes_needed {
+        while freed < bytes_needed {
+            let freed_before_round = freed;
+            for i in 0..num_stripes {
+                if freed >= bytes_needed {
+                    break;
+                }
+                let stripe = (start + i) % num_stripes;
+                let mut lock = self.read_cache[stripe].write().unwrap();
                 if let Some((_, v)) = lock.pop_lowest_priority() {
                     #[cfg(feature = "cache_metrics")]
                     {
@@ -514,9 +520,10 @@ impl PagedCachedFile {
                     }
                     freed += v.len();
                     self.read_cache_bytes.fetch_sub(v.len(), Ordering::AcqRel);
-                } else {
-                    break;
                 }
+            }
+            if freed == freed_before_round {
+                break;
             }
         }
     }
@@ -1470,6 +1477,152 @@ mod test {
             16 * PAGE
         );
         cached_file.flush().unwrap();
+    }
+
+    const STRIPE_TEST_PAGE: usize = 128;
+    const STRIPE_TEST_PAGES: usize = 1024;
+    const STRIPE_TEST_HOT: usize = 128;
+
+    fn page_offset(page: usize) -> u64 {
+        (page * STRIPE_TEST_PAGE) as u64
+    }
+
+    fn stripe_test_file(file_pages: usize) -> PagedCachedFile {
+        let (backend, _) = CountingBackend::new(page_offset(file_pages));
+        PagedCachedFile::new(
+            Box::new(backend),
+            STRIPE_TEST_PAGE as u64,
+            STRIPE_TEST_PAGES * STRIPE_TEST_PAGE,
+        )
+    }
+
+    // Fills the cache exactly to its budget of STRIPE_TEST_PAGES pages, reading the first
+    // STRIPE_TEST_HOT of them twice so they are marked for a second chance. Consecutive page
+    // offsets land in consecutive stripes, so both sets span every stripe.
+    fn warm_hot_and_cold_pages(cached_file: &PagedCachedFile) {
+        for i in 0..STRIPE_TEST_PAGES {
+            cached_file
+                .read(page_offset(i), STRIPE_TEST_PAGE, PageHint::Clean)
+                .unwrap();
+        }
+        for i in 0..STRIPE_TEST_HOT {
+            cached_file
+                .read(page_offset(i), STRIPE_TEST_PAGE, PageHint::Clean)
+                .unwrap();
+        }
+        assert_eq!(
+            cached_file.read_cache_bytes.load(Ordering::Acquire),
+            STRIPE_TEST_PAGES * STRIPE_TEST_PAGE
+        );
+    }
+
+    // Every hot page is still cached, and no stripe holds more than two pages more than another
+    fn assert_hot_pages_resident_and_stripes_even(cached_file: &PagedCachedFile) {
+        for i in 0..STRIPE_TEST_HOT {
+            let offset = page_offset(i);
+            let stripe: usize = (offset % PagedCachedFile::lock_stripes())
+                .try_into()
+                .unwrap();
+            assert!(
+                cached_file.read_cache[stripe]
+                    .read()
+                    .unwrap()
+                    .iter()
+                    .any(|(k, _)| *k == offset),
+                "hot page {offset} was evicted"
+            );
+        }
+        let lens: Vec<usize> = cached_file
+            .read_cache
+            .iter()
+            .map(|stripe| stripe.read().unwrap().len())
+            .collect();
+        let min = *lens.iter().min().unwrap();
+        let max = *lens.iter().max().unwrap();
+        assert!(
+            min > 0 && max - min <= 2,
+            "uneven residency across stripes: {lens:?}"
+        );
+    }
+
+    // Shrinking must thin every stripe from its cold end rather than empty whole stripes: a
+    // four-fold shrink that leaves twice the hot set resident keeps all of it
+    #[test]
+    fn shrink_evicts_evenly_across_stripes() {
+        let cached_file = stripe_test_file(2 * STRIPE_TEST_PAGES);
+        warm_hot_and_cold_pages(&cached_file);
+
+        let budget = STRIPE_TEST_PAGES / 4 * STRIPE_TEST_PAGE;
+        cached_file.set_max_cache_size(budget).unwrap();
+        assert_eq!(cached_file.read_cache_bytes.load(Ordering::Acquire), budget);
+        assert_hot_pages_resident_and_stripes_even(&cached_file);
+
+        cached_file.set_max_cache_size(0).unwrap();
+        assert_eq!(cached_file.read_cache_bytes.load(Ordering::Acquire), 0);
+    }
+
+    // A burst of writes past the budget evicts from the read cache one page per write; those
+    // evictions must spread over the stripes the same way
+    #[test]
+    fn write_burst_evicts_evenly_across_stripes() {
+        let cached_file = stripe_test_file(2 * STRIPE_TEST_PAGES);
+        warm_hot_and_cold_pages(&cached_file);
+
+        // Half the budget of new pages: the write buffer fills to its half and then spills, while
+        // each write takes a read cache page
+        for i in STRIPE_TEST_PAGES..STRIPE_TEST_PAGES + STRIPE_TEST_PAGES / 2 {
+            let mut page = cached_file
+                .write(page_offset(i), STRIPE_TEST_PAGE, true)
+                .unwrap();
+            page.mem_mut().fill(0x33);
+            drop(page);
+        }
+        assert!(
+            cached_file.read_cache_bytes.load(Ordering::Acquire)
+                + cached_file.write_buffer_bytes.load(Ordering::Acquire)
+                <= STRIPE_TEST_PAGES * STRIPE_TEST_PAGE
+        );
+        assert_eq!(
+            cached_file.read_cache_bytes.load(Ordering::Acquire),
+            STRIPE_TEST_PAGES / 2 * STRIPE_TEST_PAGE
+        );
+        assert_hot_pages_resident_and_stripes_even(&cached_file);
+        cached_file.flush().unwrap();
+    }
+
+    // Readers adding pages while the budget shrinks and grows must neither deadlock nor leave the
+    // cache above a budget set once they are done
+    #[test]
+    fn shrink_with_concurrent_readers() {
+        let cached_file = Arc::new(stripe_test_file(STRIPE_TEST_PAGES));
+        let readers: Vec<_> = (0..4)
+            .map(|t| {
+                let cached_file = cached_file.clone();
+                std::thread::spawn(move || {
+                    for round in 0..20 {
+                        for i in 0..STRIPE_TEST_PAGES {
+                            let page = (i * 7 + t + round) % STRIPE_TEST_PAGES;
+                            cached_file
+                                .read(page_offset(page), STRIPE_TEST_PAGE, PageHint::Clean)
+                                .unwrap();
+                        }
+                    }
+                })
+            })
+            .collect();
+        for _ in 0..50 {
+            for pages in [STRIPE_TEST_PAGES / 4, 1, 0, STRIPE_TEST_PAGES] {
+                cached_file
+                    .set_max_cache_size(pages * STRIPE_TEST_PAGE)
+                    .unwrap();
+            }
+        }
+        for reader in readers {
+            reader.join().unwrap();
+        }
+        let budget = STRIPE_TEST_PAGES / 4 * STRIPE_TEST_PAGE;
+        cached_file.set_max_cache_size(budget).unwrap();
+        assert!(cached_file.read_cache_bytes.load(Ordering::Acquire) <= budget);
     }
 
     // Pages spilled to the file by write-buffer pressure must stay visible to readers, alongside
