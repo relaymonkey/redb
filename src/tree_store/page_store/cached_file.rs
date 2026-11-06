@@ -431,9 +431,11 @@ impl PagedCachedFile {
             CacheStats {
                 evictions: self.evictions.load(Ordering::Acquire),
                 read_hits,
-                read_misses: read_total - read_hits,
+                // The two counters are separate atomics: a reader between a hit's two increments
+                // sees hits ahead of the total for a moment, so the difference saturates.
+                read_misses: read_total.saturating_sub(read_hits),
                 write_hits,
-                write_misses: write_total - write_hits,
+                write_misses: write_total.saturating_sub(write_hits),
                 used_bytes,
             }
         }
