@@ -632,8 +632,39 @@ fn open_writer_lock_for_mode(
     }
 }
 
+/// How many freed-table pages one durable commit may return to the allocator. A commit after a
+/// long read drops would otherwise free everything that read held in one go, and stall the
+/// writer for as long as that takes; the rest is left for later commits.
+///
+/// Each durable commit may free `floor` pages plus twice the pages recorded in the freed tables
+/// since the commit before it (this one's own included). The backlog therefore shrinks by at
+/// least `floor` plus what was added on every durable commit, until it is gone: no page waits
+/// forever, and the cost of a commit stays the floor's plus a multiple of its own work.
+pub(crate) struct ReclaimAllowance {
+    // Pages written to DATA_FREED_TABLE or SYSTEM_FREED_TABLE since the last durable commit
+    // took the allowance
+    recorded: u64,
+    floor: u64,
+}
+
+impl Default for ReclaimAllowance {
+    fn default() -> Self {
+        Self {
+            recorded: 0,
+            floor: RECLAIM_FLOOR_PAGES,
+        }
+    }
+}
+
+// Returning a page costs 130-175 ns with the freed table cached (`freed_backlog_benchmark` on an
+// 8 vCPU shared-core host: 8.4M pages in 1.46 s) and about 420 ns cold (a 165 GB backlog took
+// 16.9 s), so the floor costs a commit 35-110 ms
+pub(crate) const RECLAIM_FLOOR_PAGES: u64 = 1 << 18;
+
 pub(crate) struct TransactionalMemory {
     unpersisted: Mutex<UnpersistedState>,
+    // Paces the return of freed-table pages to the allocator; see `ReclaimAllowance`
+    reclaim: Mutex<ReclaimAllowance>,
     // Shared, so that a `WriterLock` can outlive this and still release its range
     storage: Arc<PagedCachedFile>,
     state: Mutex<InMemoryState>,
@@ -1154,6 +1185,7 @@ impl TransactionalMemory {
 
         let mem = Self {
             unpersisted: Mutex::new(UnpersistedState::default()),
+            reclaim: Mutex::new(ReclaimAllowance::default()),
             storage,
             state: Mutex::new(state),
             #[cfg(debug_assertions)]
@@ -2090,6 +2122,25 @@ impl TransactionalMemory {
             transaction_ids.push(transaction_id);
         }
         transaction_ids
+    }
+
+    // Counts pages written to a freed table, for the next durable commit's allowance
+    pub(crate) fn record_freed_table_pages(&self, pages: usize) {
+        let mut reclaim = self.reclaim.lock().unwrap();
+        reclaim.recorded = reclaim.recorded.saturating_add(pages as u64);
+    }
+
+    // The pages this durable commit may return to the allocator from the freed tables. Resets
+    // the count of recorded pages.
+    pub(crate) fn take_reclaim_allowance(&self) -> u64 {
+        let mut reclaim = self.reclaim.lock().unwrap();
+        let recorded = mem::take(&mut reclaim.recorded);
+        reclaim.floor.saturating_add(recorded.saturating_mul(2))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_reclaim_floor(&self, pages: u64) {
+        self.reclaim.lock().unwrap().floor = pages;
     }
 
     pub(crate) fn take_unpersisted_data_freed(&self) -> BTreeMap<TransactionId, Vec<PageNumber>> {

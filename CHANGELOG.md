@@ -1,6 +1,9 @@
 # redb - Changelog
 
 ## 5.0.0 - 2026-XX-XX
+* A durable commit returns at most a bounded number of freed pages to the allocator, the rest being
+  left for later commits, so the first commit after a long-lived read transaction drops no longer
+  stalls to free every page that read held. Compaction and closing the database still free all.
 * Add `Database::set_cache_size()`, which changes the cache size of an open database. Lowering it
   frees the memory before returning; raising it lets the cache grow.
 * `CacheStats::used_bytes()` is now reported whether or not the `cache_metrics` feature is enabled.

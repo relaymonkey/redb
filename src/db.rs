@@ -1253,6 +1253,7 @@ impl Database {
             }
             force_commit = false;
             txn.skip_allocator_state_record();
+            txn.reclaim_without_bound();
             txn.set_two_phase_commit(true);
             txn.set_shrink_policy(shrink_policy);
             txn.commit_with(header_lock)
@@ -1888,6 +1889,7 @@ fn commit_and_trim(
     .map_err(|e| e.into_storage_error())?;
     tx.set_quick_repair(record_allocator_state);
     tx.disable_post_commit_free();
+    tx.reclaim_without_bound();
     tx.set_shrink_policy(ShrinkPolicy::Maximum);
     tx.commit_with(header_lock)
         .map_err(|e| e.into_storage_error())?;

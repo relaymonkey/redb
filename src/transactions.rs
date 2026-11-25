@@ -394,6 +394,32 @@ enum PostCommitFree {
     Disabled,
 }
 
+// Whether a durable commit returns freed-table pages to the allocator within its allowance
+// (`TransactionalMemory::take_reclaim_allowance`) or all that are eligible
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum ReclaimBound {
+    Allowance,
+    Unbounded,
+}
+
+// The pages a durable commit has left to return to the allocator. An entry is always processed
+// whole, so the allowance is overrun by at most one entry.
+struct ReclaimBudget {
+    remaining: Option<u64>,
+}
+
+impl ReclaimBudget {
+    fn spent(&self) -> bool {
+        self.remaining == Some(0)
+    }
+
+    fn spend(&mut self, pages: usize) {
+        if let Some(remaining) = &mut self.remaining {
+            *remaining = remaining.saturating_sub(pages as u64);
+        }
+    }
+}
+
 // Like a Table but only one may be open at a time to avoid possible races
 pub struct SystemTable<'s, K: Key + 'static, V: Value + 'static> {
     name: String,
@@ -941,6 +967,7 @@ pub struct WriteTransaction {
     shrink_policy: ShrinkPolicy,
     quick_repair: bool,
     post_commit_free: PostCommitFree,
+    reclaim_bound: ReclaimBound,
     // Set by a savepoint restore, to discard the in-memory freed-page records of the non-durable
     // commits it rolled back. Kept transaction-local so that an abort leaves them in place.
     restored_transaction: Option<TransactionId>,
@@ -984,6 +1011,7 @@ impl WriteTransaction {
             // keeps on there
             quick_repair: mem.concurrency_mode() == ConcurrencyMode::MultiWriter,
             post_commit_free: PostCommitFree::Enabled,
+            reclaim_bound: ReclaimBound::Allowance,
             restored_transaction: None,
             shrink_policy: ShrinkPolicy::Default,
             savepoint_state: Mutex::new(SavepointTransactionState::default()),
@@ -1608,6 +1636,11 @@ impl WriteTransaction {
         self.post_commit_free = PostCommitFree::Disabled;
     }
 
+    // For commits whose purpose is to free every pending page: compaction and the close
+    pub(crate) fn reclaim_without_bound(&mut self) {
+        self.reclaim_bound = ReclaimBound::Unbounded;
+    }
+
     /// Open the given table
     ///
     /// The table will be created if it does not exist
@@ -1889,6 +1922,7 @@ impl WriteTransaction {
         transaction_id: TransactionId,
         mut freed_pages: Vec<PageNumber>,
     ) -> Result {
+        self.mem.record_freed_table_pages(freed_pages.len());
         let mut system_tables = self.system_tables.lock().unwrap();
         let mut freed_table = system_tables.open_system_table(DATA_FREED_TABLE)?;
         let mut pagination_counter = 0;
@@ -2081,7 +2115,15 @@ impl WriteTransaction {
             )?
         }
         .map_or(self.transaction_id, |x| x.next());
-        self.process_freed_pages(free_until_transaction)?;
+        // Taken after the records above are written, so that the allowance covers them
+        let allowance = self.mem.take_reclaim_allowance();
+        let mut budget = ReclaimBudget {
+            remaining: match self.reclaim_bound {
+                ReclaimBound::Allowance => Some(allowance),
+                ReclaimBound::Unbounded => None,
+            },
+        };
+        self.process_freed_pages(free_until_transaction, &mut budget)?;
         // Flush allocated pages (including previously unpersisted allocations that are now
         // becoming durable) AFTER process_freed_pages, so that any pages reclaimed here have
         // already been dropped from the in-memory `unpersisted_allocations` map.
@@ -2173,6 +2215,7 @@ impl WriteTransaction {
                 user_root,
                 &page_allocator,
                 savepoint_horizon,
+                &mut budget,
             )?;
         }
 
@@ -2184,6 +2227,7 @@ impl WriteTransaction {
         user_root: Option<BtreeHeader>,
         page_allocator: &PageAllocator,
         savepoint_horizon: u64,
+        budget: &mut ReclaimBudget,
     ) -> Result {
         let epilogue_transaction = self.transaction_id.next();
         let mut free_until = self
@@ -2209,6 +2253,7 @@ impl WriteTransaction {
                 &mut system_tables,
                 DATA_FREED_TABLE,
                 free_until,
+                budget,
                 |page| {
                     freed_any = true;
                     // See process_freed_pages(): free_until excludes pages that are still needed
@@ -2397,7 +2442,11 @@ impl WriteTransaction {
 
     // NOTE: must be called before store_system_freed_pages() during commit, since this can create
     // more pages freed by the current transaction
-    fn process_freed_pages(&mut self, free_until: TransactionId) -> Result {
+    fn process_freed_pages(
+        &mut self,
+        free_until: TransactionId,
+        budget: &mut ReclaimBudget,
+    ) -> Result {
         // We assume below that PageNumber is length 8
         assert_eq!(PageNumber::serialized_size(), 8);
 
@@ -2417,12 +2466,14 @@ impl WriteTransaction {
                 &mut system_tables,
                 DATA_FREED_TABLE,
                 free_until,
+                budget,
                 &mut free_page,
             )?;
             extracted_transactions.extend(Self::extract_freed_pages(
                 &mut system_tables,
                 SYSTEM_FREED_TABLE,
                 free_until,
+                budget,
                 &mut free_page,
             )?);
             extracted_transactions
@@ -2433,13 +2484,18 @@ impl WriteTransaction {
         Ok(())
     }
 
+    // Removes the entries of transactions before `free_until`, oldest first, while `budget`
+    // lasts, and passes their pages to `process_page`. Entries left behind stay in the table, still
+    // allocated, for a later commit: an entry is removed in the same commit that frees its pages,
+    // so a crash at any point neither frees a page twice nor loses one.
     fn extract_freed_pages(
         system_tables: &mut SystemNamespace,
         definition: SystemTableDefinition<TransactionIdWithPagination, PageList>,
         free_until: TransactionId,
+        budget: &mut ReclaimBudget,
         mut process_page: impl FnMut(PageNumber),
     ) -> Result<Vec<TransactionId>> {
-        if system_tables.get_system_table_root(definition)?.is_none() {
+        if budget.spent() || system_tables.get_system_table_root(definition)?.is_none() {
             return Ok(vec![]);
         }
 
@@ -2449,7 +2505,12 @@ impl WriteTransaction {
             pagination_id: 0,
         };
         let mut extracted_transactions = vec![];
-        for entry in freed.extract_from_if(..key, |_, _| true)? {
+        let mut entries = freed.extract_from_if(..key, |_, _| true)?;
+        // Checked before each entry is taken: taking it removes it
+        while !budget.spent() {
+            let Some(entry) = entries.next() else {
+                break;
+            };
             let (key, page_list) = entry?;
             let transaction_id = TransactionId::new(key.value().transaction_id);
             if extracted_transactions.last().copied() != Some(transaction_id) {
@@ -2459,7 +2520,9 @@ impl WriteTransaction {
             for i in 0..page_list.len() {
                 process_page(page_list.get(i));
             }
+            budget.spend(page_list.len());
         }
+        entries.close()?;
 
         Ok(extracted_transactions)
     }
@@ -2586,6 +2649,7 @@ impl WriteTransaction {
             |system_freed_tree: &mut SystemFreedTree| {
                 let mut pagination_id =
                     Self::next_system_freed_pagination_id(system_freed_tree, transaction_id)?;
+                let mut recorded = 0;
                 while !system_freed_pages.lock().unwrap().is_empty() {
                     let chunk_size = 200;
                     let buffer_size = PageList::required_bytes(chunk_size);
@@ -2606,12 +2670,14 @@ impl WriteTransaction {
                         } else {
                             access_guard.as_mut().push_back(page);
                             stored_pages = true;
+                            recorded += 1;
                         }
                     }
                     drop(access_guard);
 
                     pagination_id += 1;
                 }
+                self.mem.record_freed_table_pages(recorded);
                 Ok(())
             },
         )?;
@@ -2917,7 +2983,10 @@ impl Debug for ReadTransaction {
 mod test {
     #[cfg(feature = "experimental-api-5")]
     use crate::ReadableTable;
-    use crate::{Database, ReadableDatabase, StorageError, TableDefinition, TransactionError};
+    use crate::{
+        Database, ReadableDatabase, ReadableTableMetadata, StorageError, TableDefinition,
+        TransactionError,
+    };
 
     const X: TableDefinition<&str, &str> = TableDefinition::new("x");
     const BIG_VALUE: TableDefinition<u64, &[u8]> = TableDefinition::new("big_value");
@@ -3315,5 +3384,299 @@ mod test {
 
         let write_txn = db.begin_write().unwrap();
         assert!(write_txn.transaction_id > remove_txn_id.next());
+    }
+
+    // A file shared across handles, whose crash image is what the last completed sync made
+    // durable. Syncs from `freeze_from` on no longer advance it: the crash point.
+    #[derive(Clone, Debug, Default)]
+    struct CrashFile {
+        state: alloc::sync::Arc<std::sync::Mutex<CrashFileState>>,
+    }
+
+    #[derive(Debug, Default)]
+    struct CrashFileState {
+        live: Vec<u8>,
+        durable: Vec<u8>,
+        syncs: u64,
+        freeze_from: Option<u64>,
+    }
+
+    impl CrashFile {
+        fn syncs(&self) -> u64 {
+            self.state.lock().unwrap().syncs
+        }
+
+        fn freeze_from(&self, sync: u64) {
+            self.state.lock().unwrap().freeze_from = Some(sync);
+        }
+
+        fn crash_image(&self) -> Self {
+            let durable = self.state.lock().unwrap().durable.clone();
+            let file = Self::default();
+            file.state.lock().unwrap().live = durable;
+            file
+        }
+
+        fn len(&self) -> u64 {
+            self.state.lock().unwrap().live.len() as u64
+        }
+    }
+
+    impl crate::StorageBackend for CrashFile {
+        fn len(&self) -> Result<u64, std::io::Error> {
+            Ok(CrashFile::len(self))
+        }
+
+        fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), std::io::Error> {
+            let state = self.state.lock().unwrap();
+            let offset = usize::try_from(offset).unwrap();
+            if offset + out.len() > state.live.len() {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            }
+            out.copy_from_slice(&state.live[offset..offset + out.len()]);
+            Ok(())
+        }
+
+        fn set_len(&self, len: u64) -> Result<(), std::io::Error> {
+            self.state
+                .lock()
+                .unwrap()
+                .live
+                .resize(usize::try_from(len).unwrap(), 0);
+            Ok(())
+        }
+
+        fn sync_data(&self) -> Result<(), std::io::Error> {
+            let mut state = self.state.lock().unwrap();
+            state.syncs += 1;
+            if state.freeze_from.is_none_or(|f| state.syncs < f) {
+                state.durable = state.live.clone();
+            }
+            Ok(())
+        }
+
+        fn write(&self, offset: u64, data: &[u8]) -> Result<(), std::io::Error> {
+            let mut state = self.state.lock().unwrap();
+            let offset = usize::try_from(offset).unwrap();
+            if offset + data.len() > state.live.len() {
+                state.live.resize(offset + data.len(), 0);
+            }
+            state.live[offset..offset + data.len()].copy_from_slice(data);
+            Ok(())
+        }
+    }
+
+    const BACKLOG_VALUES: u64 = 2000;
+    // Well under the pages a backlog of BACKLOG_VALUES holds, so that it takes several commits
+    const SMALL_FLOOR: u64 = 64;
+    // The most one commit may return under SMALL_FLOOR: the floor and twice its own few records,
+    // overrun by at most one entry of DATA_FREED_TABLE (400 pages)
+    const MOST_RETURNED: u64 = 800;
+    const SMALL: TableDefinition<u64, u64> = TableDefinition::new("small");
+
+    fn open_crash_file(file: CrashFile) -> Database {
+        let db = Database::builder().create_with_backend(file).unwrap();
+        db.get_memory().set_reclaim_floor(SMALL_FLOOR);
+        db
+    }
+
+    fn begin(db: &Database, quick_repair: bool) -> super::WriteTransaction {
+        let mut txn = db.begin_write().unwrap();
+        txn.set_quick_repair(quick_repair);
+        txn
+    }
+
+    fn fill(db: &Database, quick_repair: bool) {
+        let value = [7u8; 3000];
+        let txn = begin(db, quick_repair);
+        {
+            let mut table = txn.open_table(BIG_VALUE).unwrap();
+            for i in 0..BACKLOG_VALUES {
+                table.insert(i, value.as_slice()).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+    }
+
+    fn small_commit(db: &Database, quick_repair: bool, key: u64) {
+        let txn = begin(db, quick_repair);
+        txn.open_table(SMALL).unwrap().insert(key, key).unwrap();
+        txn.commit().unwrap();
+    }
+
+    // The pages DATA_FREED_TABLE still holds, freed but not yet returned to the allocator
+    fn pending_data_freed_pages(db: &Database) -> u64 {
+        use super::{DATA_FREED_TABLE, TransactionIdWithPagination};
+        let txn = db.begin_write().unwrap();
+        let mut pages = 0;
+        {
+            let mut system_tables = txn.system_tables.lock().unwrap();
+            if system_tables
+                .get_system_table_root(DATA_FREED_TABLE)
+                .unwrap()
+                .is_some()
+            {
+                let table = system_tables.open_system_table(DATA_FREED_TABLE).unwrap();
+                for entry in table.range::<TransactionIdWithPagination>(..).unwrap() {
+                    pages += entry.unwrap().1.value().len() as u64;
+                }
+            }
+        }
+        txn.abort().unwrap();
+        pages
+    }
+
+    // Fills the table, then deletes all of it under a read that holds the pages, and drops the
+    // read: every page of the table is now freed and eligible at once
+    fn backlog(db: &Database, quick_repair: bool) {
+        fill(db, quick_repair);
+        let read = db.begin_read().unwrap();
+        let txn = begin(db, quick_repair);
+        {
+            let mut table = txn.open_table(BIG_VALUE).unwrap();
+            for i in 0..BACKLOG_VALUES {
+                table.remove(i).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+        drop(read);
+    }
+
+    // Commits until the backlog is gone, checking that each commit returns some of it and no
+    // more than its allowance. Returns the commits it took.
+    fn drain(db: &Database, quick_repair: bool, first_key: u64) -> u64 {
+        let mut pending = pending_data_freed_pages(db);
+        let mut commits = 0;
+        while pending > 0 {
+            small_commit(db, quick_repair, first_key + commits);
+            commits += 1;
+            let now = pending_data_freed_pages(db);
+            assert!(
+                now < pending,
+                "a commit returned nothing of {pending} pages"
+            );
+            assert!(
+                pending - now <= MOST_RETURNED,
+                "a commit returned {} pages, past its allowance",
+                pending - now
+            );
+            pending = now;
+        }
+        commits
+    }
+
+    fn check_contents(db: &Database, small_keys: u64) {
+        let txn = db.begin_read().unwrap();
+        assert!(txn.open_table(BIG_VALUE).unwrap().is_empty().unwrap());
+        if small_keys == 0 {
+            return;
+        }
+        let table = txn.open_table(SMALL).unwrap();
+        for key in 0..small_keys {
+            assert_eq!(table.get(key).unwrap().unwrap().value(), key);
+        }
+    }
+
+    // After a read drops, the next commit returns only its allowance of the pages the read held,
+    // and later commits return the rest: none is lost, and the space is reused
+    #[test]
+    fn a_backlog_is_returned_over_several_commits_within_the_allowance() {
+        for quick_repair in [false, true] {
+            let file = CrashFile::default();
+            let mut db = open_crash_file(file.clone());
+            backlog(&db, quick_repair);
+            let held = pending_data_freed_pages(&db);
+            assert!(held >= BACKLOG_VALUES, "the read held {held} pages");
+
+            let commits = drain(&db, quick_repair, 0);
+            assert!(
+                commits >= held / MOST_RETURNED,
+                "drained in {commits} commits"
+            );
+            check_contents(&db, commits);
+            assert!(db.check_integrity().unwrap(), "quick_repair={quick_repair}");
+
+            // Every page came back: no more pages are allocated, and the file is no larger, than
+            // after the same commits returning all they can
+            let unbounded = CrashFile::default();
+            let reference = open_crash_file(unbounded.clone());
+            reference.get_memory().set_reclaim_floor(u64::MAX / 4);
+            backlog(&reference, quick_repair);
+            for key in 0..commits {
+                small_commit(&reference, quick_repair, key);
+            }
+            assert_eq!(pending_data_freed_pages(&reference), 0);
+            #[cfg(debug_assertions)]
+            assert!(
+                db.get_memory().all_allocated_pages().len()
+                    <= reference.get_memory().all_allocated_pages().len()
+            );
+            assert!(
+                file.len() <= unbounded.len(),
+                "{} > {}",
+                file.len(),
+                unbounded.len()
+            );
+        }
+    }
+
+    // A commit's allowance covers the pages it frees itself, so that a commit stream that frees
+    // more than the floor never builds a backlog
+    #[test]
+    fn a_commit_returns_the_pages_it_freed_itself() {
+        let db = open_crash_file(CrashFile::default());
+        fill(&db, false);
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(BIG_VALUE).unwrap();
+            for i in 0..BACKLOG_VALUES {
+                table.remove(i).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+        assert_eq!(pending_data_freed_pages(&db), 0);
+    }
+
+    // A crash at any sync of the commits that return a backlog leaves a file that opens with the
+    // allocator matching its trees, holds every committed row, and returns the rest of the
+    // backlog afterwards: no page is freed twice or leaked
+    #[test]
+    fn a_crash_while_returning_a_backlog_frees_no_page_twice_and_leaks_none() {
+        for quick_repair in [false, true] {
+            // Counts the syncs of the draining commits on a run without a crash
+            let file = CrashFile::default();
+            let db = open_crash_file(file.clone());
+            backlog(&db, quick_repair);
+            let first = file.syncs();
+            let commits = drain(&db, quick_repair, 0);
+            let last = file.syncs();
+            drop(db);
+            assert!(commits >= 2);
+
+            for crash_at in first + 1..=last {
+                let file = CrashFile::default();
+                let db = open_crash_file(file.clone());
+                backlog(&db, quick_repair);
+                file.freeze_from(crash_at);
+                drain(&db, quick_repair, 0);
+                core::mem::forget(db);
+
+                let image = file.crash_image();
+                let mut db = open_crash_file(image);
+                assert!(
+                    db.check_integrity().unwrap(),
+                    "crash at sync {crash_at}, quick_repair={quick_repair}"
+                );
+                // The rows of the commits that were durable at the crash, in order
+                let durable_small = {
+                    let txn = db.begin_read().unwrap();
+                    txn.open_table(SMALL)
+                        .map_or(0, |table| table.len().unwrap())
+                };
+                check_contents(&db, durable_small);
+                drain(&db, quick_repair, durable_small);
+                assert!(db.check_integrity().unwrap());
+            }
+        }
     }
 }
