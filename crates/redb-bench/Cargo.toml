@@ -50,3 +50,7 @@ harness = false
 [[bench]]
 name = "freed_backlog_benchmark"
 harness = false
+
+[[bench]]
+name = "steady_commit_benchmark"
+harness = false
