@@ -101,6 +101,8 @@ impl RegionTracker {
     }
 }
 
+// `region_allocators` keeps its name, which the lint flags once the struct has a third field
+#[allow(clippy::struct_field_names)]
 pub(super) struct Allocators {
     pub(super) region_tracker: RegionTracker,
     pub(super) region_allocators: Vec<BuddyAllocator>,
