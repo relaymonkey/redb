@@ -1405,6 +1405,15 @@ impl Database {
     // Whether the primary slot's trees verify. A Corrupted error counts as "they do not", so that
     // a torn slot carrying an invalid page number falls back to the secondary like any other bad
     // primary, rather than aborting the repair. Other errors (e.g. I/O) still propagate.
+    // A verification's outcome, with a corrupt page as a failed one
+    fn verifies(verified: Result<bool>) -> Result<bool> {
+        match verified {
+            Ok(verified) => Ok(verified),
+            Err(StorageError::Corrupted(_)) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     fn primary_verifies(mem: &Arc<TransactionalMemory>) -> Result<bool> {
         match Self::verify_primary_checksums(mem.clone()) {
             Ok(verified) => Ok(verified),
@@ -1673,6 +1682,11 @@ impl Database {
             Arc::new(TransactionGuard::untracked()),
             resolver.clone(),
         )?;
+        // The saved state is trusted without walking the trees, so the pages it is read through
+        // must verify: a corrupt one sends the open to the full repair, which reports it
+        if !Self::verifies(system_table_tree.verify_own_checksum())? {
+            return Ok(None);
+        }
         let Some(allocator_state_table) = system_table_tree
             .get_table::<AllocatorStateKey, &[u8]>(ALLOCATOR_STATE_TABLE_NAME, TableType::Normal)
             .map_err(|e| e.into_storage_error_or_corrupted("Unexpected TableError"))?
@@ -1690,6 +1704,10 @@ impl Database {
             Arc::new(TransactionGuard::untracked()),
             resolver,
         )?;
+
+        if !Self::verifies(tree.verify_checksum())? {
+            return Ok(None);
+        }
 
         // Make sure this isn't stale allocator state left over from a previous transaction
         if !mem.is_valid_allocator_state(&tree)? {

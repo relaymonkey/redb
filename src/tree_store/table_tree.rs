@@ -92,6 +92,11 @@ impl TableTree {
         self.tree.transaction_guard()
     }
 
+    // Verifies the pages of the tree of table definitions only, not of the tables
+    pub(crate) fn verify_own_checksum(&self) -> Result<bool> {
+        self.tree.verify_checksum()
+    }
+
     pub(crate) fn verify_checksums(&self) -> Result<bool> {
         if !self.tree.verify_checksum()? {
             return Ok(false);

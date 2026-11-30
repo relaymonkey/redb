@@ -3910,4 +3910,38 @@ mod test {
         let (written, regions) = db.get_memory().last_allocator_state_save();
         assert_eq!(written, regions);
     }
+
+    // The saved allocator state is trusted without walking the trees, so a flipped byte in it must
+    // send the open to the full repair, which reports the corruption, never to a load of garbage
+    #[test]
+    fn a_corrupt_saved_allocator_state_is_repaired_not_loaded() {
+        let none = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let file = CrashFile::default();
+        let db = open_quick_repair_file(file.clone(), &none);
+        spread(&db);
+        for i in 0..3 {
+            spread_step(&db, i * 5);
+        }
+        core::mem::forget(db);
+        let image = file.crash_image();
+        {
+            let mut state = image.state.lock().unwrap();
+            let len = state.live.len();
+            for offset in (8192..len).step_by(4096) {
+                state.live[offset + 100] ^= 0xff;
+            }
+        }
+        let repaired = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let flag = repaired.clone();
+        let mut builder = Database::builder();
+        builder
+            .set_region_size(SMALL_REGION)
+            .set_quick_repair(true)
+            .set_repair_callback(move |_| {
+                flag.store(true, core::sync::atomic::Ordering::SeqCst);
+            });
+        if builder.create_with_backend(image).is_ok() {
+            assert!(repaired.load(core::sync::atomic::Ordering::SeqCst));
+        }
+    }
 }
