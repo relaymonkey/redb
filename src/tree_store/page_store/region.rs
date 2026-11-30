@@ -104,6 +104,9 @@ impl RegionTracker {
 pub(super) struct Allocators {
     pub(super) region_tracker: RegionTracker,
     pub(super) region_allocators: Vec<BuddyAllocator>,
+    // Per region: whether the allocator state table holds this region's current state, so a
+    // quick-repair commit rewrites only the regions that changed since the last save
+    pub(super) saved: Vec<bool>,
 }
 
 impl Allocators {
@@ -122,10 +125,23 @@ impl Allocators {
             region_allocators.push(allocator);
         }
 
+        let saved = vec![false; region_allocators.len()];
         Self {
             region_tracker,
             region_allocators,
+            saved,
         }
+    }
+
+    pub(super) fn mark_unsaved(&mut self, region: u32) {
+        if let Some(saved) = self.saved.get_mut(region as usize) {
+            *saved = false;
+        }
+    }
+
+    pub(super) fn mark_all_unsaved(&mut self) {
+        self.saved.clear();
+        self.saved.resize(self.region_allocators.len(), false);
     }
 
     pub(crate) fn xxh3_hash(&self) -> u128 {
@@ -157,6 +173,8 @@ impl Allocators {
             }
             cmp::Ordering::Greater => false,
         };
+        // A region whose size changes serializes to a different length: rewrite them all
+        self.saved.clear();
 
         if shrink {
             // Drop all regions that were removed
@@ -201,5 +219,6 @@ impl Allocators {
                 }
             }
         }
+        self.saved.resize(self.region_allocators.len(), false);
     }
 }

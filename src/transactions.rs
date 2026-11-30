@@ -10,10 +10,10 @@ use crate::transaction_tracker::{
 #[cfg(all(debug_assertions, not(redb_no_std)))]
 use crate::tree_store::PageNumberHashSet;
 use crate::tree_store::{
-    AllocationPolicy, Btree, BtreeHeader, BtreeMut, DatabaseLayout, HeaderGuard,
-    InternalTableDefinition, MAX_PAIR_LENGTH, MAX_VALUE_LENGTH, Page, PageAllocator, PageHint,
-    PageListMut, PageNumber, PageNumberHashMap, PageResolver, PageTracker, SerializedSavepoint,
-    ShrinkPolicy, TableTree, TableTreeMut, TableType, TransactionalMemory,
+    AllocationPolicy, AllocatorStateSave, Btree, BtreeHeader, BtreeMut, DatabaseLayout,
+    HeaderGuard, InternalTableDefinition, MAX_PAIR_LENGTH, MAX_VALUE_LENGTH, Page, PageAllocator,
+    PageHint, PageListMut, PageNumber, PageNumberHashMap, PageResolver, PageTracker,
+    SerializedSavepoint, ShrinkPolicy, TableTree, TableTreeMut, TableType, TransactionalMemory,
 };
 use crate::types::{Key, Value};
 use crate::{
@@ -1009,7 +1009,8 @@ impl WriteTransaction {
             two_phase_commit: false,
             // A multi-writer commit records the allocator state, which `set_quick_repair()`
             // keeps on there
-            quick_repair: mem.concurrency_mode() == ConcurrencyMode::MultiWriter,
+            quick_repair: mem.concurrency_mode() == ConcurrencyMode::MultiWriter
+                || mem.quick_repair_default(),
             post_commit_free: PostCommitFree::Enabled,
             reclaim_bound: ReclaimBound::Allowance,
             restored_transaction: None,
@@ -2133,61 +2134,54 @@ impl WriteTransaction {
         let system_freed_pages = system_tables.system_freed_pages();
         let system_root = {
             let system_tree = system_tables.table_tree.flush_table_root_updates()?;
-            system_tree
-                .delete_table(ALLOCATOR_STATE_TABLE_NAME, TableType::Normal)
-                .map_err(|e| e.into_storage_error_or_corrupted("Unexpected TableError"))?;
-
             // No snapshot of an allocator state that needs repair: the next open must rebuild
             // it instead of trusting the snapshot
-            if self.quick_repair && !self.mem.needs_repair() {
-                system_tree.create_table_and_flush_table_root(
+            let record = self.quick_repair && !self.mem.needs_repair();
+            let kept = record
+                && system_tree
+                    .get_table_untyped(ALLOCATOR_STATE_TABLE_NAME, TableType::Normal)
+                    .map_err(|e| e.into_storage_error_or_corrupted("Unexpected TableError"))?
+                    .is_some();
+            if kept {
+                // The table holds the state of every region not changed since it was saved:
+                // rewrite only the changed ones
+                system_tree.update_table_and_flush_table_root(
                     ALLOCATOR_STATE_TABLE_NAME,
                     |system_tree_ref, tree: &mut AllocatorStateTreeMut| {
-                        loop {
-                            let num_regions = self
-                                .mem
-                                .reserve_allocator_state(tree, self.transaction_id)?;
-
-                            // The allocator snapshot must match the committed system root. Pages
-                            // freed while building that root stay allocated in the snapshot and are
-                            // recorded in SYSTEM_FREED_TABLE before the allocator state is saved.
-                            self.store_system_freed_pages(
-                                system_tree_ref,
-                                self.transaction_id,
-                                system_freed_pages.clone(),
-                                None,
-                            )?;
-
-                            if self.mem.try_save_allocator_state(tree, num_regions)? {
-                                return Ok(());
-                            }
-
-                            // Clear out the table before retrying, just in case the number of regions
-                            // has somehow shrunk. Don't use retain_in() for this, since it doesn't
-                            // free the pages immediately -- we need to reuse those pages to guarantee
-                            // that our retry loop will eventually terminate
-                            while let Some(guards) = tree.last()? {
-                                let key = guards.0.value();
-                                drop(guards);
-                                tree.remove(&key)?;
-                            }
-                        }
+                        self.save_allocator_state(system_tree_ref, tree, &system_freed_pages)
                     },
                 )?;
+            } else {
+                system_tree
+                    .delete_table(ALLOCATOR_STATE_TABLE_NAME, TableType::Normal)
+                    .map_err(|e| e.into_storage_error_or_corrupted("Unexpected TableError"))?;
+                self.mem.mark_allocator_state_unsaved();
+                if record {
+                    system_tree.create_table_and_flush_table_root(
+                        ALLOCATOR_STATE_TABLE_NAME,
+                        |system_tree_ref, tree: &mut AllocatorStateTreeMut| {
+                            self.save_allocator_state(system_tree_ref, tree, &system_freed_pages)
+                        },
+                    )?;
+                }
             }
 
             system_tree.finalize_dirty_checksums()?
         };
 
         let page_allocator = self.page_allocator();
-        self.mem.commit(
+        if let Err(error) = self.mem.commit(
             user_root,
             system_root,
             self.transaction_id,
             self.two_phase_commit,
             self.shrink_policy,
             header_lock,
-        )?;
+        ) {
+            // The table this commit saved may not be the one the file keeps
+            self.mem.mark_allocator_state_unsaved();
+            return Err(error);
+        }
         // All of this transaction's allocations are durable; discard the per-txn tracker.
         let _ = page_allocator.take_allocated_since_commit();
 
@@ -2629,6 +2623,60 @@ impl WriteTransaction {
         }
 
         Ok(())
+    }
+
+    // Saves the allocator state into `tree`, which holds the state of every region marked saved:
+    // reserves space for the changed regions, records the system pages freed so far (they stay
+    // allocated in the snapshot), then writes the snapshot into the reserved space. Each round of
+    // reservations allocates pages and may change more regions, so it repeats until a save finds
+    // every changed region reserved; the reserved set only grows, up to the region count.
+    fn save_allocator_state(
+        &self,
+        system_tree: &mut TableTreeMut,
+        tree: &mut AllocatorStateTreeMut,
+        system_freed_pages: &Arc<Mutex<Vec<PageNumber>>>,
+    ) -> Result {
+        // Another process may have saved the table since: rewrite every region
+        if self.mem.concurrency_mode().is_multi_process_writable() {
+            self.mem.mark_allocator_state_unsaved();
+        }
+        let mut reserved = vec![];
+        loop {
+            let num_regions =
+                self.mem
+                    .reserve_allocator_state(tree, self.transaction_id, &mut reserved)?;
+
+            // The allocator snapshot must match the committed system root. Pages freed while
+            // building that root stay allocated in the snapshot and are recorded in
+            // SYSTEM_FREED_TABLE before the allocator state is saved.
+            self.store_system_freed_pages(
+                system_tree,
+                self.transaction_id,
+                system_freed_pages.clone(),
+                None,
+            )?;
+
+            match self
+                .mem
+                .try_save_allocator_state(tree, num_regions, &reserved)?
+            {
+                AllocatorStateSave::Saved => return Ok(()),
+                AllocatorStateSave::Retry => {}
+                AllocatorStateSave::Restart => {
+                    // Clear out the table before retrying, in case the number of regions has
+                    // shrunk. Don't use retain_in() for this, since it doesn't free the pages
+                    // immediately -- we need to reuse those pages to guarantee that our retry
+                    // loop will eventually terminate
+                    while let Some(guards) = tree.last()? {
+                        let key = guards.0.value();
+                        drop(guards);
+                        tree.remove(&key)?;
+                    }
+                    reserved.clear();
+                    self.mem.mark_allocator_state_unsaved();
+                }
+            }
+        }
     }
 
     fn store_system_freed_pages(
@@ -3678,5 +3726,188 @@ mod test {
                 assert!(db.check_integrity().unwrap());
             }
         }
+    }
+
+    // Regions small enough that a few megabytes span several of them
+    const SMALL_REGION: u64 = 1 << 20;
+    const SPREAD_VALUES: u64 = 3000;
+
+    fn open_quick_repair_file(
+        file: CrashFile,
+        repaired: &alloc::sync::Arc<core::sync::atomic::AtomicBool>,
+    ) -> Database {
+        let repaired = repaired.clone();
+        let mut builder = Database::builder();
+        builder
+            .set_region_size(SMALL_REGION)
+            .set_quick_repair(true)
+            .set_repair_callback(move |_| {
+                repaired.store(true, core::sync::atomic::Ordering::SeqCst);
+            });
+        builder.create_with_backend(file).unwrap()
+    }
+
+    // Values over several regions, in one quick-repair commit (the builder's default)
+    fn spread(db: &Database) {
+        let value = [7u8; 3000];
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(BIG_VALUE).unwrap();
+            for i in 0..SPREAD_VALUES {
+                table.insert(i, value.as_slice()).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+    }
+
+    // How step `i` commits: mostly quick-repair (the default), with a durable commit without it
+    // and a non-durable commit among them
+    fn step_kind(i: u64) -> (bool, bool) {
+        let durable = i % 5 != 4;
+        let quick_repair = i % 5 != 2;
+        (durable, quick_repair)
+    }
+
+    // Rewrites a few values spread over the file, so the frees and allocations touch several
+    // regions, and records the step in SMALL
+    fn spread_step(db: &Database, i: u64) {
+        let (durable, quick_repair) = step_kind(i);
+        let value = [u8::try_from(i % 251).unwrap(); 3000];
+        let mut txn = db.begin_write().unwrap();
+        if !durable {
+            txn.set_durability(crate::Durability::None).unwrap();
+        }
+        if !quick_repair {
+            txn.set_quick_repair(false);
+        }
+        {
+            let mut table = txn.open_table(BIG_VALUE).unwrap();
+            for k in 0..3 {
+                table
+                    .insert((i * 997 + k * 1009) % SPREAD_VALUES, value.as_slice())
+                    .unwrap();
+            }
+            txn.open_table(SMALL).unwrap().insert(i, i).unwrap();
+        }
+        txn.commit().unwrap();
+    }
+
+    const SPREAD_STEPS: u64 = 15;
+
+    // A crash at any sync of a run of commits that each change a few regions of a file of many
+    // regions reopens without a repair whenever the last durable commit was a quick-repair one,
+    // and the allocator state it loads matches the one rebuilt from the trees. The saved state is
+    // rewritten only for the changed regions, so a region whose save was skipped while it had
+    // changed would load stale here.
+    #[test]
+    fn a_crash_after_an_incremental_quick_repair_commit_needs_no_repair() {
+        use crate::ReadableTable;
+        let none = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let file = CrashFile::default();
+        let db = open_quick_repair_file(file.clone(), &none);
+        spread(&db);
+        let first = file.syncs();
+        // The sync that completes each durable step: the commit a crash after it reopens from
+        let mut completed = vec![];
+        for i in 0..SPREAD_STEPS {
+            spread_step(&db, i);
+            if step_kind(i).0 {
+                completed.push((file.syncs(), step_kind(i).1));
+            }
+        }
+        let last = file.syncs();
+        drop(db);
+
+        for crash_at in first + 1..=last {
+            let file = CrashFile::default();
+            let db = open_quick_repair_file(file.clone(), &none);
+            spread(&db);
+            file.freeze_from(crash_at);
+            for i in 0..SPREAD_STEPS {
+                spread_step(&db, i);
+            }
+            core::mem::forget(db);
+
+            let repaired = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+            let mut db = open_quick_repair_file(file.crash_image(), &repaired);
+            // The step whose rows the reopened file holds last
+            let durable_step = {
+                let txn = db.begin_read().unwrap();
+                txn.open_table(SMALL)
+                    .ok()
+                    .and_then(|table| table.last().unwrap().map(|(key, _)| key.value()))
+            };
+            // The last commit completed before the crash (the spread is a quick-repair one): only
+            // a commit without quick-repair leaves the open a repair. A commit whose first sync
+            // made it durable but not its second is recovered by that repair too
+            let expect_repair = completed
+                .iter()
+                .rev()
+                .find(|(sync, _)| *sync < crash_at)
+                .is_some_and(|(_, quick_repair)| !quick_repair);
+            assert_eq!(
+                repaired.load(core::sync::atomic::Ordering::SeqCst),
+                expect_repair,
+                "crash at sync {crash_at}, last durable step {durable_step:?}"
+            );
+            assert!(
+                db.check_integrity().unwrap(),
+                "crash at sync {crash_at}, last durable step {durable_step:?}"
+            );
+        }
+    }
+
+    // A small quick-repair commit on a file of many regions saves the state of the few regions it
+    // changed, not of every region
+    #[test]
+    fn a_quick_repair_commit_saves_only_the_regions_it_changed() {
+        let none = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let file = CrashFile::default();
+        let db = open_quick_repair_file(file.clone(), &none);
+        spread(&db);
+        let (written, regions) = db.get_memory().last_allocator_state_save();
+        assert_eq!(written, regions, "the first save writes every region");
+        assert!(regions >= 8, "{regions} regions");
+        for i in 0..5 {
+            let txn = db.begin_write().unwrap();
+            txn.open_table(SMALL).unwrap().insert(i, i + 1).unwrap();
+            txn.commit().unwrap();
+            let (written, regions) = db.get_memory().last_allocator_state_save();
+            assert!(
+                written <= 3,
+                "commit {i} wrote {written} of {regions} regions"
+            );
+        }
+        // A reopen after a crash loads the saved state, which holds every region: the next commit
+        // saves only what it changed
+        core::mem::forget(db);
+        let db = open_quick_repair_file(file.crash_image(), &none);
+        // A commit that changes nothing: the only pages it allocates are the saved state's own,
+        // in a region no save of this commit has reserved yet, which takes the save a second round
+        db.begin_write().unwrap().commit().unwrap();
+        let (written, regions) = db.get_memory().last_allocator_state_save();
+        assert!(
+            (1..=3).contains(&written),
+            "wrote {written} of {regions} regions"
+        );
+        let txn = db.begin_write().unwrap();
+        txn.open_table(SMALL).unwrap().insert(50, 50).unwrap();
+        txn.commit().unwrap();
+        let (written, regions) = db.get_memory().last_allocator_state_save();
+        assert!(
+            written <= 3,
+            "after a reopen, wrote {written} of {regions} regions"
+        );
+        // A durable commit without quick-repair deletes the saved state: the next save writes
+        // every region again
+        let mut txn = db.begin_write().unwrap();
+        txn.set_quick_repair(false);
+        txn.open_table(SMALL).unwrap().insert(100, 100).unwrap();
+        txn.commit().unwrap();
+        let txn = db.begin_write().unwrap();
+        txn.open_table(SMALL).unwrap().insert(101, 101).unwrap();
+        txn.commit().unwrap();
+        let (written, regions) = db.get_memory().last_allocator_state_save();
+        assert_eq!(written, regions);
     }
 }

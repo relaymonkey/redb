@@ -28,8 +28,8 @@ pub(crate) use layout::DatabaseLayout;
 #[cfg(all(test, feature = "experimental-multiprocess"))]
 pub(crate) use page_manager::HEADER_LOCK;
 pub(crate) use page_manager::{
-    AllocationPolicy, FILE_FORMAT_VERSION3, HeaderGuard, PageAllocator, PageResolver, ShrinkPolicy,
-    TransactionalMemory, WriterLock, xxh3_checksum,
+    AllocationPolicy, AllocatorStateSave, FILE_FORMAT_VERSION3, HeaderGuard, PageAllocator,
+    PageResolver, ShrinkPolicy, TransactionalMemory, WriterLock, xxh3_checksum,
 };
 pub use savepoint::Savepoint;
 pub(crate) use savepoint::SerializedSavepoint;

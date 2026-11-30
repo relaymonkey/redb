@@ -2046,6 +2046,7 @@ pub struct Builder {
     cache_size: usize,
     concurrency_mode: ConcurrencyMode,
     repair_callback: Box<dyn Fn(&mut RepairSession)>,
+    quick_repair: bool,
 }
 
 impl Builder {
@@ -2065,7 +2066,30 @@ impl Builder {
             concurrency_mode: ConcurrencyMode::ExclusiveWriter,
             cache_size: 1024 * 1024 * 1024,
             repair_callback: Box::new(|_| {}),
+            quick_repair: false,
         }
+    }
+
+    /// Set whether every write transaction starts with quick-repair enabled (defaults to false)
+    ///
+    /// See [`WriteTransaction::set_quick_repair`], which can still change it per transaction. A
+    /// single durable commit without quick-repair discards the saved allocator state, so a crash
+    /// after it needs a full repair again: enabling it here covers every commit.
+    ///
+    /// With quick-repair, a durable commit rewrites the saved state only of the regions of the
+    /// file whose allocations changed since the last save.
+    pub fn set_quick_repair(&mut self, enabled: bool) -> &mut Self {
+        self.quick_repair = enabled;
+        self
+    }
+
+    fn with_defaults(
+        &self,
+        db: Result<Database, DatabaseError>,
+    ) -> Result<Database, DatabaseError> {
+        let db = db?;
+        db.mem.set_quick_repair_default(self.quick_repair);
+        Ok(db)
     }
 
     /// Set a callback which will be invoked periodically in the event that the database file needs
@@ -2130,7 +2154,7 @@ impl Builder {
             .truncate(false)
             .open(path)?;
 
-        Database::new(
+        self.with_defaults(Database::new(
             Box::new(FileBackend::new(file)?),
             true,
             self.page_size,
@@ -2138,7 +2162,7 @@ impl Builder {
             self.cache_size,
             self.concurrency_mode,
             &self.repair_callback,
-        )
+        ))
     }
 
     /// Opens an existing redb database.
@@ -2146,7 +2170,7 @@ impl Builder {
     pub fn open(&self, path: impl AsRef<Path>) -> Result<Database, DatabaseError> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
 
-        Database::new(
+        self.with_defaults(Database::new(
             Box::new(FileBackend::new(file)?),
             false,
             self.page_size,
@@ -2154,7 +2178,7 @@ impl Builder {
             self.cache_size,
             self.concurrency_mode,
             &self.repair_callback,
-        )
+        ))
     }
 
     /// Opens an existing redb database.
@@ -2188,7 +2212,7 @@ impl Builder {
     /// The file must be empty or contain a valid database.
     #[cfg(not(redb_no_std))]
     pub fn create_file(&self, file: File) -> Result<Database, DatabaseError> {
-        Database::new(
+        self.with_defaults(Database::new(
             Box::new(FileBackend::new(file)?),
             true,
             self.page_size,
@@ -2196,7 +2220,7 @@ impl Builder {
             self.cache_size,
             self.concurrency_mode,
             &self.repair_callback,
-        )
+        ))
     }
 
     /// Open an existing or create a new database with the given backend.
@@ -2204,7 +2228,7 @@ impl Builder {
         &self,
         backend: impl StorageBackend,
     ) -> Result<Database, DatabaseError> {
-        Database::new(
+        self.with_defaults(Database::new(
             Box::new(backend),
             true,
             self.page_size,
@@ -2212,7 +2236,7 @@ impl Builder {
             self.cache_size,
             self.concurrency_mode,
             &self.repair_callback,
-        )
+        ))
     }
 }
 

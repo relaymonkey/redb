@@ -416,6 +416,16 @@ impl TableTreeMut {
         name: &str,
         f: impl FnOnce(&mut BtreeMut<K, V>) -> Result,
     ) -> Result {
+        self.update_table_and_flush_table_root(name, |_, tree| f(tree))
+    }
+
+    // As open_table_and_flush_table_root(), with the table tree also lent to the closure, as
+    // create_table_and_flush_table_root() does
+    pub(crate) fn update_table_and_flush_table_root<K: Key + 'static, V: Value + 'static>(
+        &mut self,
+        name: &str,
+        f: impl FnOnce(&mut Self, &mut BtreeMut<K, V>) -> Result,
+    ) -> Result {
         assert!(self.pending_table_updates.is_empty());
 
         // Reserve space in the table tree, and make sure the path to the entry is
@@ -441,7 +451,7 @@ impl TableTreeMut {
             self.freed_pages.clone(),
             self.allocated_pages.clone(),
         );
-        f(&mut tree)?;
+        f(self, &mut tree)?;
 
         // Finalize the table's checksums
         let table_root = tree.finalize_dirty_checksums()?;

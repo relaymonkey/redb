@@ -357,7 +357,9 @@ impl InMemoryState {
     }
 
     fn get_region_mut(&mut self, region: u32) -> &mut BuddyAllocator {
-        &mut self.allocators_mut().region_allocators[region as usize]
+        let allocators = self.allocators_mut();
+        allocators.mark_unsaved(region);
+        &mut allocators.region_allocators[region as usize]
     }
 
     fn get_region_tracker_mut(&mut self) -> &mut RegionTracker {
@@ -661,6 +663,15 @@ impl Default for ReclaimAllowance {
 // 16.9 s), so the floor costs a commit 35-110 ms
 pub(crate) const RECLAIM_FLOOR_PAGES: u64 = 1 << 18;
 
+// What `try_save_allocator_state()` did
+pub(crate) enum AllocatorStateSave {
+    Saved,
+    // A region changed since the reservations: reserve it too, then try again
+    Retry,
+    // The region count or a region's size changed: clear the table and start over
+    Restart,
+}
+
 pub(crate) struct TransactionalMemory {
     unpersisted: Mutex<UnpersistedState>,
     // Paces the return of freed-table pages to the allocator; see `ReclaimAllowance`
@@ -680,6 +691,11 @@ pub(crate) struct TransactionalMemory {
     // While set, no allocator state is persisted and shutdowns are not recorded as clean,
     // forcing the next open to rebuild the state from the committed trees
     needs_repair: AtomicBool,
+    // Whether a new write transaction starts with quick-repair on; see Builder::set_quick_repair()
+    quick_repair_default: AtomicBool,
+    // The regions the last allocator state save wrote, and the region count then
+    #[cfg(test)]
+    last_save: Mutex<(u32, u32)>,
     concurrency_mode: ConcurrencyMode,
     read_only: bool,
     // Held for the duration of every header file lock. Ensures in-process threads do not overlap
@@ -1195,6 +1211,9 @@ impl TransactionalMemory {
             #[cfg(debug_assertions)]
             allocated_pages: Arc::new(Mutex::new(PageNumberHashSet::default())),
             needs_repair: AtomicBool::new(false),
+            quick_repair_default: AtomicBool::new(false),
+            #[cfg(test)]
+            last_save: Mutex::new((0, 0)),
             concurrency_mode,
             read_only,
             in_process_header_lock,
@@ -1414,6 +1433,20 @@ impl TransactionalMemory {
     }
 
     /// Whether another process may have this database open while one process writes.
+    // (regions written, region count) of the last allocator state save
+    #[cfg(test)]
+    pub(crate) fn last_allocator_state_save(&self) -> (u32, u32) {
+        *self.last_save.lock().unwrap()
+    }
+
+    pub(crate) fn set_quick_repair_default(&self, enabled: bool) {
+        self.quick_repair_default.store(enabled, Ordering::Release);
+    }
+
+    pub(crate) fn quick_repair_default(&self) -> bool {
+        self.quick_repair_default.load(Ordering::Acquire)
+    }
+
     pub(crate) fn concurrency_mode(&self) -> ConcurrencyMode {
         self.concurrency_mode
     }
@@ -1578,29 +1611,43 @@ impl TransactionalMemory {
         Ok(())
     }
 
+    // Marks every region as not held by the allocator state table, so the next quick-repair
+    // commit rewrites them all. For when the table is deleted, or a commit fails after a save
+    pub(crate) fn mark_allocator_state_unsaved(&self) {
+        let mut state = self.state.lock().unwrap();
+        if let AllocatorState::Loaded(allocators) = &mut state.allocators {
+            allocators.mark_all_unsaved();
+        }
+    }
+
+    // Reserves space in the allocator state table for every region that changed since the last
+    // save and is not yet in `reserved`, then for the region tracker and the transaction id.
+    // Returns the number of regions. The reservations allocate pages, which may change more
+    // regions: `try_save_allocator_state()` says when another round is needed.
     pub(crate) fn reserve_allocator_state(
         &self,
         tree: &mut AllocatorStateTreeMut,
         transaction_id: TransactionId,
+        reserved: &mut Vec<bool>,
     ) -> Result<u32> {
         let state = self.state.lock().unwrap();
         let layout = state.header.layout();
         let num_regions = layout.num_regions();
         let allocators = state.allocators();
+        reserved.resize(num_regions as usize, false);
         let region_tracker_len = allocators.region_tracker.to_vec().len();
-        let region_lens: Vec<usize> = allocators
-            .region_allocators
-            .iter()
-            .map(|x| x.to_vec().len())
+        let region_lens: Vec<(u32, usize)> = (0..num_regions)
+            .filter(|&i| !reserved[i as usize] && !allocators.saved[i as usize])
+            .map(|i| (i, allocators.region_allocators[i as usize].to_vec().len()))
             .collect();
         drop(state);
 
-        for i in 0..num_regions {
-            let region_bytes_len = region_lens[i as usize];
+        for (i, region_bytes_len) in region_lens {
             tree.insert(
                 &AllocatorStateKey::Region(i),
                 &vec![0; region_bytes_len].as_ref(),
             )?;
+            reserved[i as usize] = true;
         }
 
         tree.insert(
@@ -1616,20 +1663,41 @@ impl TransactionalMemory {
         Ok(num_regions)
     }
 
-    // Returns true on success, or false if the number of regions has changed
+    // Writes the state of the `reserved` regions and the region tracker into the space
+    // `reserve_allocator_state()` reserved, without allocating. Every other region must be held by
+    // the table already; one that changed since is a reason for another round of reservations.
     pub(crate) fn try_save_allocator_state(
         &self,
         tree: &mut AllocatorStateTreeMut,
         num_regions: u32,
-    ) -> Result<bool> {
-        // Has the number of regions changed since reserve_allocator_state() was called?
-        let state = self.state.lock().unwrap();
-        if num_regions != state.header.layout().num_regions() {
-            return Ok(false);
+        reserved: &[bool],
+    ) -> Result<AllocatorStateSave> {
+        let mut state = self.state.lock().unwrap();
+        // Has the number of regions changed since reserve_allocator_state() was called? A region
+        // past the end left by a shrink also needs the table cleared
+        if num_regions != state.header.layout().num_regions()
+            || tree.get(&AllocatorStateKey::Region(num_regions))?.is_some()
+        {
+            return Ok(AllocatorStateSave::Restart);
         }
 
         let allocators = state.allocators();
+        if (0..num_regions as usize).any(|i| !reserved[i] && !allocators.saved[i]) {
+            return Ok(AllocatorStateSave::Retry);
+        }
         for i in 0..num_regions {
+            if !reserved[i as usize] {
+                #[cfg(debug_assertions)]
+                {
+                    let stored = tree.get(&AllocatorStateKey::Region(i))?;
+                    assert!(
+                        stored.as_ref().map(|value| value.value())
+                            == Some(allocators.region_allocators[i as usize].to_vec().as_slice()),
+                        "region {i} is marked saved but the allocator state table differs"
+                    );
+                }
+                continue;
+            }
             let region_bytes = &allocators.region_allocators[i as usize].to_vec();
             if tree
                 .get(&AllocatorStateKey::Region(i))?
@@ -1639,7 +1707,7 @@ impl TransactionalMemory {
                 < region_bytes.len()
             {
                 // The allocator state grew too much since we reserved space
-                return Ok(false);
+                return Ok(AllocatorStateSave::Restart);
             }
             tree.insert_inplace(&AllocatorStateKey::Region(i), &region_bytes.as_ref())?;
         }
@@ -1653,14 +1721,23 @@ impl TransactionalMemory {
             < region_tracker_bytes.len()
         {
             // The allocator state grew too much since we reserved space
-            return Ok(false);
+            return Ok(AllocatorStateSave::Restart);
         }
         tree.insert_inplace(
             &AllocatorStateKey::RegionTracker,
             &region_tracker_bytes.as_ref(),
         )?;
 
-        Ok(true)
+        let allocators = state.allocators_mut();
+        allocators.saved.clear();
+        allocators.saved.resize(num_regions as usize, true);
+        #[cfg(test)]
+        {
+            let written = reserved.iter().filter(|&&reserved| reserved).count();
+            *self.last_save.lock().unwrap() = (u32::try_from(written).unwrap(), num_regions);
+        }
+
+        Ok(AllocatorStateSave::Saved)
     }
 
     // Returns true if the allocator state table is up to date, or false if it's stale
@@ -1699,9 +1776,12 @@ impl TransactionalMemory {
         );
 
         let mut state = self.state.lock().unwrap();
+        // Loaded from the table, so the table holds every region's state
+        let saved = vec![true; region_allocators.len()];
         state.allocators = AllocatorState::Loaded(Allocators {
             region_tracker,
             region_allocators,
+            saved,
         });
 
         // Resize the allocators to match the current file size
