@@ -3944,4 +3944,108 @@ mod test {
             assert!(repaired.load(core::sync::atomic::Ordering::SeqCst));
         }
     }
+
+    // A quick-repair commit whose reservations for the saved state allocate in a region the commit
+    // had not changed before them has to save that region too, in another round: left out, the
+    // table would keep that region's state from before the commit, and an open after a crash
+    // would load it as current. With regions of 64 MiB a region's saved state is over a page, so
+    // the leaf that holds it needs a block of two pages; region 0 below has single free pages
+    // only, so the commit's own pages go there and that leaf goes to another region, which the
+    // commit does not otherwise change. With 4 GiB regions (about 265 KB of state each) the same happens
+    // whenever the regions a commit changes have no free block that large.
+    #[test]
+    fn a_reservation_that_spills_into_an_unchanged_region_is_saved_too() {
+        const REGION: u64 = 64 << 20;
+        let open =
+            |file: CrashFile, repaired: &alloc::sync::Arc<core::sync::atomic::AtomicBool>| {
+                let repaired = repaired.clone();
+                let mut builder = Database::builder();
+                builder
+                    .set_region_size(REGION)
+                    .set_quick_repair(true)
+                    .set_repair_callback(move |_| {
+                        repaired.store(true, core::sync::atomic::Ordering::SeqCst);
+                    });
+                builder.create_with_backend(file).unwrap()
+            };
+        let none = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let file = CrashFile::default();
+        let db = open(file.clone(), &none);
+        let mem = db.get_memory();
+        let one_page = [7u8; 3000];
+        let two_pages = [8u8; 6000];
+        let insert = |keys: core::ops::Range<u64>, value: &[u8]| {
+            let txn = db.begin_write().unwrap();
+            {
+                let mut table = txn.open_table(BIG_VALUE).unwrap();
+                for key in keys {
+                    table.insert(key, value).unwrap();
+                }
+            }
+            txn.commit().unwrap();
+        };
+        // Fill region 0 with values of a page each
+        let mut next = 0;
+        while mem.lowest_free_region(0) == Some(0) {
+            insert(next..next + 1000, one_page.as_slice());
+            next += 1000;
+            assert!(next < 100_000);
+        }
+        // Free every other one of the first half: single free pages in region 0
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(BIG_VALUE).unwrap();
+            for key in (0..next / 2).step_by(2) {
+                table.remove(key).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+        for _ in 0..3 {
+            db.begin_write().unwrap().commit().unwrap();
+        }
+        // From here no freed page returns to the allocator while this reader lives, so a region
+        // changes only where a commit allocates: a commit's durable save would otherwise return
+        // the previous saved state's pages first, and change their region before it reserves
+        let reader = db.begin_read().unwrap();
+        // Use up region 0's free blocks of two pages, which freed neighbours may have formed
+        let txn = db.begin_write().unwrap();
+        {
+            let mut table = txn.open_table(BIG_VALUE).unwrap();
+            let mut big = 1 << 32;
+            while mem.lowest_free_region(1) == Some(0) {
+                table.insert(big, two_pages.as_slice()).unwrap();
+                big += 1;
+            }
+        }
+        txn.commit().unwrap();
+        assert_ne!(
+            mem.lowest_free_region(1),
+            Some(0),
+            "region 0 has a free block of two pages"
+        );
+        assert_eq!(
+            mem.lowest_free_region(0),
+            Some(0),
+            "region 0 has no free page"
+        );
+        // The value's pages go to region 0; the leaf of the saved state goes to the lowest
+        // region with two free pages, which this commit has not changed before it reserves
+        let retries = mem.allocator_state_save_retries();
+        insert(next..next + 1, one_page.as_slice());
+        let spilled = mem.allocator_state_save_retries() > retries;
+        let crashed = file.crash_image();
+        drop(reader);
+        drop(db);
+
+        let repaired = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let mut db = open(crashed, &repaired);
+        assert!(!repaired.load(core::sync::atomic::Ordering::SeqCst));
+        // The loaded allocator state must equal the one rebuilt from the trees
+        assert!(db.check_integrity().unwrap());
+        // Checked last, so that a save which skips the round fails on the state it left above
+        assert!(
+            spilled,
+            "the commit's reservations did not spill into another region"
+        );
+    }
 }

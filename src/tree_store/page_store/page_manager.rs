@@ -696,6 +696,9 @@ pub(crate) struct TransactionalMemory {
     // The regions the last allocator state save wrote, and the region count then
     #[cfg(test)]
     last_save: Mutex<(u32, u32)>,
+    // How many allocator state saves found a region changed by their own reservations
+    #[cfg(test)]
+    save_retries: Mutex<u64>,
     concurrency_mode: ConcurrencyMode,
     read_only: bool,
     // Held for the duration of every header file lock. Ensures in-process threads do not overlap
@@ -1214,6 +1217,8 @@ impl TransactionalMemory {
             quick_repair_default: AtomicBool::new(false),
             #[cfg(test)]
             last_save: Mutex::new((0, 0)),
+            #[cfg(test)]
+            save_retries: Mutex::new(0),
             concurrency_mode,
             read_only,
             in_process_header_lock,
@@ -1437,6 +1442,23 @@ impl TransactionalMemory {
     #[cfg(test)]
     pub(crate) fn last_allocator_state_save(&self) -> (u32, u32) {
         *self.last_save.lock().unwrap()
+    }
+
+    // The lowest region the region tracker offers a free block of `order` in
+    #[cfg(test)]
+    pub(crate) fn lowest_free_region(&self, order: u8) -> Option<u32> {
+        self.state
+            .lock()
+            .unwrap()
+            .allocators()
+            .region_tracker
+            .find_free(order)
+    }
+
+    // Allocator state saves that went round again because a reservation changed another region
+    #[cfg(test)]
+    pub(crate) fn allocator_state_save_retries(&self) -> u64 {
+        *self.save_retries.lock().unwrap()
     }
 
     pub(crate) fn set_quick_repair_default(&self, enabled: bool) {
@@ -1683,6 +1705,10 @@ impl TransactionalMemory {
 
         let allocators = state.allocators();
         if (0..num_regions as usize).any(|i| !reserved[i] && !allocators.saved[i]) {
+            #[cfg(test)]
+            {
+                *self.save_retries.lock().unwrap() += 1;
+            }
             return Ok(AllocatorStateSave::Retry);
         }
         for i in 0..num_regions {
